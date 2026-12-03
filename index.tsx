@@ -80,8 +80,66 @@ interface WatchSession {
     reconnectTimer: number | null;
 }
 
+interface ViewerCallEntry {
+    userId: string;
+    kind: "screen" | "cam";
+    call: MediaConnection;
+}
+
 const watchSessions = new Map<string, WatchSession>();
+const activeViewerCalls = new Set<ViewerCallEntry>();
 let localOverlay: TileOverlay | null = null;
+
+function getAuthMetadata() {
+    return {
+        userId: UserStore.getCurrentUser()?.id || "",
+        channelId: SelectedChannelStore.getVoiceChannelId() || ""
+    };
+}
+
+function isUserInSameVoiceChannel(callerUserId?: string, callerChannelId?: string): boolean {
+    if (!callerUserId || !callerChannelId) return false;
+
+    const myChannelId = SelectedChannelStore.getVoiceChannelId();
+    if (!myChannelId || callerChannelId !== myChannelId) return false;
+
+    const voiceStates = VoiceStateStore.getVoiceStatesForChannel(myChannelId);
+    if (!voiceStates) return false;
+
+    return Object.values(voiceStates).some((state: any) => state.userId === callerUserId);
+}
+
+function pruneUnauthorizedViewers() {
+    const myChannelId = SelectedChannelStore.getVoiceChannelId();
+    const voiceStates = myChannelId ? VoiceStateStore.getVoiceStatesForChannel(myChannelId) : null;
+    const validIds = new Set(voiceStates ? Object.values(voiceStates).map((s: any) => s.userId) : []);
+
+    activeViewerCalls.forEach(entry => {
+        if (!validIds.has(entry.userId)) {
+            try { entry.call.close(); } catch { }
+            activeViewerCalls.delete(entry);
+        }
+    });
+}
+
+function applyMaintainFramerate(call: MediaConnection) {
+    const apply = () => {
+        const pc = call.peerConnection;
+        if (!pc) return;
+        pc.getSenders().forEach(sender => {
+            if (sender.track?.kind !== "video") return;
+            try {
+                const params = sender.getParameters();
+                // @ts-ignore
+                params.degradationPreference = "maintain-framerate";
+                sender.setParameters(params).catch(() => { });
+            } catch { }
+        });
+    };
+
+    apply();
+    window.setTimeout(apply, 1000);
+}
 
 function getCurrentCallMembers(): CallMember[] {
     const channelId = SelectedChannelStore.getVoiceChannelId();
@@ -130,7 +188,7 @@ function findParticipantTile(targetId: string, targetName: string): HTMLElement 
 
 function probePeer(peerId: string): Promise<boolean> {
     return new Promise(resolve => {
-        if (!scannerPeer || !scannerPeer.open || scannerPeer.destroyed) {
+        if (!scannerPeer || scannerPeer.destroyed || !scannerPeer.open) {
             return resolve(false);
         }
 
@@ -139,15 +197,24 @@ function probePeer(peerId: string): Promise<boolean> {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            scannerPeer?.off("error", onPeerError);
             resolve(result);
         };
+
+        const onPeerError = (err: any) => {
+            if (err?.type === "peer-unavailable" && String(err?.message || "").includes(peerId)) {
+                finish(false);
+            }
+        };
+
+        scannerPeer.on("error", onPeerError);
 
         const timer = window.setTimeout(() => {
             try { conn.close(); } catch { }
             finish(false);
-        }, 2500);
+        }, 4500);
 
-        const conn = scannerPeer.connect(peerId, { reliable: false });
+        const conn = scannerPeer.connect(peerId, { reliable: false, metadata: getAuthMetadata() });
         conn.on("open", () => {
             try { conn.close(); } catch { }
             finish(true);
@@ -298,7 +365,7 @@ function openWatchPicker(members: CallMember[]): Promise<{ id: string; name: str
     });
 }
 
-async function openScreenPicker(sources: DesktopSource[]): Promise<ScreenPickerResult | null> {
+async function openScreenPicker(sources: DesktopSource[], title = "Compartilhar Tela"): Promise<ScreenPickerResult | null> {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const audioInputs = devices.filter(d => d.kind === "audioinput");
 
@@ -346,7 +413,7 @@ async function openScreenPicker(sources: DesktopSource[]): Promise<ScreenPickerR
         header.style.display = "flex";
         header.style.justifyContent = "space-between";
         header.style.alignItems = "center";
-        header.innerHTML = `<strong style="font-size:16px;">Compartilhar Tela</strong>`;
+        header.innerHTML = `<strong style="font-size:16px;">${title}</strong>`;
 
         const closeBtn = document.createElement("button");
         closeBtn.textContent = "Cancelar";
@@ -632,6 +699,130 @@ function restoreDiscordVoiceButtons() {
     });
 }
 
+function openStreamActionMenu(anchorEl: HTMLElement, onSwitch: () => void, onStop: () => void) {
+    document.getElementById("p2p-stream-action-menu")?.remove();
+
+    const rect = anchorEl.getBoundingClientRect();
+    const menu = document.createElement("div");
+    menu.id = "p2p-stream-action-menu";
+    Object.assign(menu.style, {
+        position: "fixed",
+        left: `${rect.left}px`,
+        bottom: `${window.innerHeight - rect.top + 8}px`,
+        backgroundColor: "#111214",
+        border: "1px solid #2b2d31",
+        borderRadius: "6px",
+        padding: "6px",
+        display: "flex",
+        flexDirection: "column",
+        gap: "4px",
+        minWidth: "170px",
+        zIndex: "100001",
+        boxShadow: "0 8px 20px rgba(0,0,0,0.65)",
+        fontFamily: "sans-serif"
+    });
+
+    const closeMenu = () => {
+        menu.remove();
+        document.removeEventListener("mousedown", onOutsideClick);
+    };
+
+    const onOutsideClick = (ev: MouseEvent) => {
+        if (!menu.contains(ev.target as Node) && !anchorEl.contains(ev.target as Node)) {
+            closeMenu();
+        }
+    };
+
+    const makeItem = (label: string, color: string, hoverBg: string, onClick: () => void) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = label;
+        Object.assign(btn.style, {
+            background: "transparent",
+            color,
+            border: "none",
+            borderRadius: "4px",
+            padding: "8px 10px",
+            textAlign: "left",
+            fontSize: "13px",
+            fontWeight: "500",
+            cursor: "pointer"
+        });
+        btn.onmouseenter = () => { btn.style.background = hoverBg; btn.style.color = "#ffffff"; };
+        btn.onmouseleave = () => { btn.style.background = "transparent"; btn.style.color = color; };
+        btn.onclick = e => {
+            e.stopPropagation();
+            closeMenu();
+            onClick();
+        };
+        return btn;
+    };
+
+    menu.append(
+        makeItem("⇄  Trocar tela", "#dbdee1", "#5865f2", onSwitch),
+        makeItem("✕  Parar transmissão", "#f23f42", "#da373c", onStop)
+    );
+
+    document.body.appendChild(menu);
+    window.setTimeout(() => document.addEventListener("mousedown", onOutsideClick), 0);
+}
+
+function removeSidebarLiveBadges() {
+    document.querySelectorAll("[data-p2p-live-badge]").forEach(el => el.remove());
+}
+
+function syncSidebarLiveBadges(liveUsers: Map<string, string>) {
+    const voiceUsers = Array.from(document.querySelectorAll<HTMLElement>('div[class*="voiceUser_"]'));
+
+    for (const row of voiceUsers) {
+        let isLive = false;
+
+        for (const [id, name] of liveUsers.entries()) {
+            if (row.querySelector(`[style*="/${id}/"]`) || row.querySelector(`img[src*="/${id}/"]`)) {
+                isLive = true;
+                break;
+            }
+            const nameEl = row.querySelector<HTMLElement>('[class*="username_"]');
+            const text = (nameEl?.textContent || "").trim().toLowerCase();
+            if (text && text === name.trim().toLowerCase()) {
+                isLive = true;
+                break;
+            }
+        }
+
+        const existingBadge = row.querySelector<HTMLElement>("[data-p2p-live-badge]");
+        if (isLive && !existingBadge) {
+            const badge = document.createElement("span");
+            badge.setAttribute("data-p2p-live-badge", "true");
+            badge.textContent = "AO VIVO";
+            Object.assign(badge.style, {
+                backgroundColor: "#da373c",
+                color: "#ffffff",
+                fontSize: "10px",
+                fontWeight: "700",
+                padding: "1px 6px",
+                borderRadius: "8px",
+                marginLeft: "auto",
+                marginRight: "6px",
+                lineHeight: "14px",
+                letterSpacing: "0.3px",
+                flexShrink: "0",
+                pointerEvents: "none"
+            });
+
+            const content = row.querySelector<HTMLElement>('div[class*="content_"]') || row;
+            const icons = content.querySelector<HTMLElement>('div[class*="icons_"]');
+            if (icons) {
+                content.insertBefore(badge, icons);
+            } else {
+                content.appendChild(badge);
+            }
+        } else if (!isLive && existingBadge) {
+            existingBadge.remove();
+        }
+    }
+}
+
 function createTileOverlay(
     targetId: string,
     targetName: string,
@@ -655,6 +846,11 @@ function createTileOverlay(
     container.innerHTML = `
         <div style="position:absolute; top:10px; right:10px; z-index:12; background:#da373c; color:white; font-size:10px; font-weight:700; padding:3px 7px; border-radius:4px; letter-spacing:0.5px; pointer-events:none;">AO VIVO</div>
 
+        <div class="p2p-paused-placeholder" style="display:none; position:absolute; inset:0; background:#111214; color:#b5bac1; flex-direction:column; align-items:center; justify-content:center; gap:8px; z-index:8; text-align:center; padding:12px;">
+            <span style="font-size:12px; font-weight:600; color:#f2f3f5;">Prévia pausada (economizando GPU)</span>
+            <button class="p2p-resume-preview-btn" style="background:#5865f2; color:white; border:none; border-radius:4px; padding:5px 10px; cursor:pointer; font-size:11px; font-weight:600;">Mostrar prévia</button>
+        </div>
+
         <div style="position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; gap:4px; background:#000;">
             <video class="p2p-screen-video" autoplay playsinline muted title="Clique para focar • Duplo clique para expandir" style="display:none; flex:2; min-width:0; height:100%; object-fit:contain; background:#000; cursor:pointer;"></video>
             <video class="p2p-cam-video" autoplay playsinline muted title="Clique para focar • Duplo clique para expandir" style="display:none; flex:1; min-width:0; height:100%; object-fit:contain; background:#000; cursor:pointer;"></video>
@@ -667,6 +863,7 @@ function createTileOverlay(
             </div>
 
             <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+                <button class="p2p-toggle-preview-btn" title="Pausar/Mostrar prévia local (economiza GPU)" style="display:none; background:rgba(255,255,255,0.16); color:white; border:none; border-radius:4px; padding:4px 7px; cursor:pointer; font-size:12px;">👁</button>
                 <button class="p2p-refresh-btn" title="Atualizar" style="background:rgba(255,255,255,0.16); color:white; border:none; border-radius:4px; padding:4px 7px; cursor:pointer; font-size:13px; line-height:1;">↻</button>
                 <button class="p2p-mute-btn" title="Desmutar / Mutar" style="background:rgba(255,255,255,0.16); color:white; border:none; border-radius:4px; padding:5px 7px; cursor:pointer; display:flex; align-items:center; justify-content:center;">${ICON_VOL_OFF}</button>
                 <input class="p2p-vol-slider" type="range" min="0" max="1" step="0.05" value="1" style="width:55px; accent-color:#5865f2; cursor:pointer;" />
@@ -686,7 +883,10 @@ function createTileOverlay(
     const videoControls = container.querySelector(".p2p-video-controls") as HTMLDivElement;
     const streamerNameEl = container.querySelector(".p2p-streamer-name") as HTMLSpanElement;
     const mutedHintEl = container.querySelector(".p2p-muted-hint") as HTMLSpanElement;
+    const pausedPlaceholder = container.querySelector(".p2p-paused-placeholder") as HTMLDivElement;
+    const resumePreviewBtn = container.querySelector(".p2p-resume-preview-btn") as HTMLButtonElement;
 
+    const togglePreviewBtn = container.querySelector(".p2p-toggle-preview-btn") as HTMLButtonElement;
     const refreshBtn = container.querySelector(".p2p-refresh-btn") as HTMLButtonElement;
     const muteBtn = container.querySelector(".p2p-mute-btn") as HTMLButtonElement;
     const volSlider = container.querySelector(".p2p-vol-slider") as HTMLInputElement;
@@ -698,6 +898,9 @@ function createTileOverlay(
 
     streamerNameEl.textContent = targetName;
 
+    let currentScreenStream: MediaStream | null = null;
+    let currentCamStream: MediaStream | null = null;
+    let isPreviewPaused = false;
     let focusedTile: "none" | "screen" | "cam" = "none";
     let isCoverMode = false;
     let isTheaterMode = false;
@@ -709,6 +912,8 @@ function createTileOverlay(
         volSlider.style.display = isLocal ? "none" : "block";
         refreshBtn.style.display = isLocal ? "none" : "inline-block";
         closeBtn.style.display = isLocal ? "none" : "inline-block";
+        togglePreviewBtn.style.display = isLocal ? "inline-block" : "none";
+        togglePreviewBtn.style.background = isPreviewPaused ? "#5865f2" : "rgba(255,255,255,0.16)";
         muteBtn.innerHTML = isMuted ? ICON_VOL_OFF : ICON_VOL_ON;
         mutedHintEl.style.display = !isLocal && isMuted ? "inline" : "none";
     };
@@ -767,13 +972,39 @@ function createTileOverlay(
         }
     };
 
+    const renderStreams = () => {
+        if (isLocal && isPreviewPaused) {
+            screenVideo.srcObject = null;
+            screenVideo.style.display = "none";
+            camVideo.srcObject = null;
+            camVideo.style.display = "none";
+            pausedPlaceholder.style.display = "flex";
+        } else {
+            pausedPlaceholder.style.display = "none";
+            screenVideo.srcObject = currentScreenStream;
+            screenVideo.muted = true;
+            screenVideo.volume = Number(volSlider.value);
+            screenVideo.style.display = currentScreenStream ? "block" : "none";
+            if (currentScreenStream) screenVideo.play().catch(() => { });
+
+            camVideo.srcObject = currentCamStream;
+            camVideo.muted = true;
+            camVideo.style.display = currentCamStream ? "block" : "none";
+            if (currentCamStream) camVideo.play().catch(() => { });
+        }
+        syncMuteUI();
+        applyLayout();
+        position();
+    };
+
     const position = () => {
         if (!container.parentElement) document.body.appendChild(container);
 
-        const inCall = Boolean(SelectedChannelStore.getVoiceChannelId());
-        const hasVideo = Boolean(screenVideo.srcObject || camVideo.srcObject);
+        const voiceChannelId = SelectedChannelStore.getVoiceChannelId();
+        const viewedChannelId = SelectedChannelStore.getChannelId();
+        const hasAnyStream = Boolean(currentScreenStream || currentCamStream);
 
-        if (!inCall || !hasVideo) {
+        if (!voiceChannelId || viewedChannelId !== voiceChannelId || !hasAnyStream) {
             lastKnownRect = null;
             container.style.display = "none";
             return;
@@ -817,6 +1048,17 @@ function createTileOverlay(
         });
     };
 
+    togglePreviewBtn.onclick = () => {
+        isPreviewPaused = !isPreviewPaused;
+        renderStreams();
+    };
+
+    resumePreviewBtn.onclick = e => {
+        e.stopPropagation();
+        isPreviewPaused = false;
+        renderStreams();
+    };
+
     screenVideo.onclick = () => {
         if (!camVideo.srcObject) return;
         focusedTile = focusedTile === "screen" ? "none" : "screen";
@@ -846,7 +1088,7 @@ function createTileOverlay(
     container.ondblclick = () => theaterBtn.click();
 
     container.onclick = e => {
-        if ((e.target as HTMLElement).closest(".p2p-video-controls")) return;
+        if ((e.target as HTMLElement).closest(".p2p-video-controls") || (e.target as HTMLElement).closest(".p2p-resume-preview-btn")) return;
 
         container.style.pointerEvents = "none";
         const underEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
@@ -905,23 +1147,12 @@ function createTileOverlay(
         camVideo,
         volSlider,
         setScreenStream(stream) {
-            screenVideo.srcObject = stream;
-            screenVideo.muted = true;
-            screenVideo.volume = Number(volSlider.value);
-            screenVideo.style.display = stream ? "block" : "none";
-            if (stream) screenVideo.play().catch(() => { });
-            syncMuteUI();
-            applyLayout();
-            position();
+            currentScreenStream = stream;
+            renderStreams();
         },
         setCamStream(stream) {
-            camVideo.srcObject = stream;
-            camVideo.muted = true;
-            camVideo.style.display = stream ? "block" : "none";
-            if (stream) camVideo.play().catch(() => { });
-            syncMuteUI();
-            applyLayout();
-            position();
+            currentCamStream = stream;
+            renderStreams();
         },
         position,
         destroy() {
@@ -931,6 +1162,8 @@ function createTileOverlay(
             if (document.fullscreenElement === container) {
                 document.exitFullscreen().catch(() => { });
             }
+            currentScreenStream = null;
+            currentCamStream = null;
             screenVideo.srcObject = null;
             camVideo.srcObject = null;
             container.remove();
@@ -940,6 +1173,21 @@ function createTileOverlay(
 
 function initP2PStream() {
     const dismissedTargets = new Set<string>();
+    const detectedLiveUsers = new Map<string, string>();
+
+    const updateSidebarBadges = () => {
+        const activeLive = new Map<string, string>(detectedLiveUsers);
+        const me = UserStore.getCurrentUser();
+        if (me && (localScreenStream || localCamStream)) {
+            activeLive.set(me.id, me.globalName || me.username || "Você");
+        }
+        watchSessions.forEach(session => {
+            if (session.hasScreen || session.hasCam) {
+                activeLive.set(session.target.id, session.target.name);
+            }
+        });
+        syncSidebarLiveBadges(activeLive);
+    };
 
     const positionAllOverlays = () => {
         localOverlay?.position();
@@ -959,13 +1207,55 @@ function initP2PStream() {
         if (screenBtn) {
             screenBtn.style.backgroundColor = localScreenStream ? "#23a559" : "";
             screenBtn.style.color = localScreenStream ? "#ffffff" : "";
-            screenBtn.title = localScreenStream ? "Parar Tela (P2P)" : "Compartilhar Tela (P2P)";
+            screenBtn.title = localScreenStream ? "Opções da transmissão (P2P)" : "Compartilhar Tela (P2P)";
         }
         if (watchBtn) {
             const count = watchSessions.size;
             watchBtn.style.backgroundColor = count > 0 ? "#5865f2" : "";
             watchBtn.style.color = count > 0 ? "#ffffff" : "";
             watchBtn.title = count > 0 ? `Assistindo ${count} transmissão(ões) (P2P)` : "Escolher quem assistir (P2P)";
+        }
+    };
+
+    const switchScreenSource = async () => {
+        if (!localScreenStream) return;
+        try {
+            const sources = await Native.getDesktopSources();
+            const selection = await openScreenPicker(sources, "Trocar Tela (Ao Vivo)");
+            if (!selection) return;
+
+            const newStream = await captureScreen(selection);
+            const newVideoTrack = newStream.getVideoTracks()[0] || null;
+            const newAudioTrack = newStream.getAudioTracks()[0] || null;
+
+            activeViewerCalls.forEach(entry => {
+                if (entry.kind !== "screen") return;
+                const pc = entry.call.peerConnection;
+                if (!pc) return;
+                pc.getSenders().forEach(sender => {
+                    if (sender.track?.kind === "video" && newVideoTrack) {
+                        sender.replaceTrack(newVideoTrack).catch(() => { });
+                    } else if (sender.track?.kind === "audio") {
+                        sender.replaceTrack(newAudioTrack).catch(() => { });
+                    }
+                });
+                applyMaintainFramerate(entry.call);
+            });
+
+            const oldStream = localScreenStream;
+            localScreenStream = newStream;
+            if (newVideoTrack) {
+                newVideoTrack.onended = () => stopScreenHost();
+            }
+
+            oldStream.getTracks().forEach(t => {
+                t.onended = null;
+                t.stop();
+            });
+
+            syncLocalOverlay();
+        } catch (err) {
+            console.error("[P2PScreenShare] Erro ao trocar tela:", err);
         }
     };
 
@@ -976,6 +1266,7 @@ function initP2PStream() {
         if (!localScreenStream && !localCamStream) {
             localOverlay?.destroy();
             localOverlay = null;
+            updateSidebarBadges();
             return;
         }
 
@@ -986,11 +1277,19 @@ function initP2PStream() {
 
         localOverlay.setScreenStream(localScreenStream);
         localOverlay.setCamStream(localCamStream);
+        updateSidebarBadges();
     };
 
     const stopScreenHost = () => {
+        document.getElementById("p2p-stream-action-menu")?.remove();
         localScreenStream?.getTracks().forEach(t => t.stop());
         localScreenStream = null;
+        activeViewerCalls.forEach(entry => {
+            if (entry.kind === "screen") {
+                try { entry.call.close(); } catch { }
+                activeViewerCalls.delete(entry);
+            }
+        });
         hostScreenPeer?.destroy();
         hostScreenPeer = null;
         syncLocalOverlay();
@@ -1000,6 +1299,12 @@ function initP2PStream() {
     const stopCamHost = () => {
         localCamStream?.getTracks().forEach(t => t.stop());
         localCamStream = null;
+        activeViewerCalls.forEach(entry => {
+            if (entry.kind === "cam") {
+                try { entry.call.close(); } catch { }
+                activeViewerCalls.delete(entry);
+            }
+        });
         hostCamPeer?.destroy();
         hostCamPeer = null;
         syncLocalOverlay();
@@ -1021,6 +1326,7 @@ function initP2PStream() {
         session.overlay.destroy();
         watchSessions.delete(targetId);
         updateVoiceButtonStyles();
+        updateSidebarBadges();
     };
 
     const stopAllWatching = () => {
@@ -1029,7 +1335,17 @@ function initP2PStream() {
 
     const toggleScreenShare = async () => {
         if (localScreenStream) {
-            stopScreenHost();
+            const existingMenu = document.getElementById("p2p-stream-action-menu");
+            if (existingMenu) {
+                existingMenu.remove();
+                return;
+            }
+            const screenBtn = document.querySelector<HTMLElement>('[data-p2p-injected="screen"]');
+            if (screenBtn) {
+                openStreamActionMenu(screenBtn, () => switchScreenSource(), () => stopScreenHost());
+            } else {
+                stopScreenHost();
+            }
             return;
         }
         try {
@@ -1048,8 +1364,24 @@ function initP2PStream() {
                 updateVoiceButtonStyles();
             });
 
+            hostScreenPeer.on("connection", conn => {
+                if (!isUserInSameVoiceChannel(conn.metadata?.userId, conn.metadata?.channelId)) {
+                    try { conn.close(); } catch { }
+                }
+            });
+
             hostScreenPeer.on("call", (call: MediaConnection) => {
+                const { userId, channelId } = call.metadata || {};
+                if (!isUserInSameVoiceChannel(userId, channelId)) {
+                    console.warn("[P2PScreenShare] Acesso negado (fora da call):", userId);
+                    try { call.close(); } catch { }
+                    return;
+                }
+                const entry: ViewerCallEntry = { userId, kind: "screen", call };
+                activeViewerCalls.add(entry);
+                call.on("close", () => activeViewerCalls.delete(entry));
                 call.answer(localScreenStream!);
+                applyMaintainFramerate(call);
             });
 
             hostScreenPeer.on("error", err => {
@@ -1093,8 +1425,24 @@ function initP2PStream() {
                 updateVoiceButtonStyles();
             });
 
+            hostCamPeer.on("connection", conn => {
+                if (!isUserInSameVoiceChannel(conn.metadata?.userId, conn.metadata?.channelId)) {
+                    try { conn.close(); } catch { }
+                }
+            });
+
             hostCamPeer.on("call", (call: MediaConnection) => {
+                const { userId, channelId } = call.metadata || {};
+                if (!isUserInSameVoiceChannel(userId, channelId)) {
+                    console.warn("[P2PScreenShare] Acesso negado (fora da call):", userId);
+                    try { call.close(); } catch { }
+                    return;
+                }
+                const entry: ViewerCallEntry = { userId, kind: "cam", call };
+                activeViewerCalls.add(entry);
+                call.on("close", () => activeViewerCalls.delete(entry));
                 call.answer(localCamStream!);
+                applyMaintainFramerate(call);
             });
 
             hostCamPeer.on("error", err => {
@@ -1153,12 +1501,15 @@ function initP2PStream() {
             session.screenPeer = new Peer({ config: ICE_CONFIG });
 
             session.screenPeer.on("open", () => {
-                const call = session.screenPeer!.call(`${SCREEN_PREFIX}${target.id}`, createDummyStream());
+                const call = session.screenPeer!.call(`${SCREEN_PREFIX}${target.id}`, createDummyStream(), {
+                    metadata: getAuthMetadata()
+                });
 
                 call.on("stream", remoteStream => {
                     session.hasScreen = true;
                     session.tryingScreen = false;
                     session.overlay.setScreenStream(remoteStream);
+                    updateSidebarBadges();
                 });
 
                 call.on("close", () => {
@@ -1187,12 +1538,15 @@ function initP2PStream() {
             session.camPeer = new Peer({ config: ICE_CONFIG });
 
             session.camPeer.on("open", () => {
-                const call = session.camPeer!.call(`${CAM_PREFIX}${target.id}`, createDummyStream());
+                const call = session.camPeer!.call(`${CAM_PREFIX}${target.id}`, createDummyStream(), {
+                    metadata: getAuthMetadata()
+                });
 
                 call.on("stream", remoteStream => {
                     session.hasCam = true;
                     session.tryingCam = false;
                     session.overlay.setCamStream(remoteStream);
+                    updateSidebarBadges();
                 });
 
                 call.on("close", () => {
@@ -1234,6 +1588,8 @@ function initP2PStream() {
         const inCall = Boolean(SelectedChannelStore.getVoiceChannelId());
         if (!inCall) {
             dismissedTargets.clear();
+            detectedLiveUsers.clear();
+            removeSidebarLiveBadges();
             if (localScreenStream) stopScreenHost();
             if (localCamStream) stopCamHost();
             if (watchSessions.size > 0) stopAllWatching();
@@ -1242,6 +1598,8 @@ function initP2PStream() {
         }
 
         positionAllOverlays();
+        updateSidebarBadges();
+        pruneUnauthorizedViewers();
 
         const actionBar = document.querySelector<HTMLDivElement>('div[class*="actionButtons_"]');
         if (!actionBar || actionBar.querySelector('[data-p2p-injected="cam"]')) return;
@@ -1293,11 +1651,29 @@ function initP2PStream() {
     uiSyncInterval = window.setInterval(() => injectIntoVoicePanel(), 350);
     injectIntoVoicePanel();
 
-    scannerPeer = new Peer({ config: ICE_CONFIG });
-    scannerPeer.on("error", () => { });
+    const ensureScannerPeer = () => {
+        if (scannerPeer && !scannerPeer.destroyed) {
+            if (scannerPeer.disconnected) {
+                try { scannerPeer.reconnect(); } catch { }
+            }
+            return;
+        }
+        scannerPeer = new Peer({ config: ICE_CONFIG });
+        scannerPeer.on("error", () => { });
+        scannerPeer.on("disconnected", () => {
+            window.setTimeout(() => {
+                if (scannerPeer && !scannerPeer.destroyed && scannerPeer.disconnected) {
+                    try { scannerPeer.reconnect(); } catch { }
+                }
+            }, 2000);
+        });
+    };
+
+    ensureScannerPeer();
 
     let isScanning = false;
     const scanCallMembers = async () => {
+        ensureScannerPeer();
         if (isScanning || !scannerPeer || !scannerPeer.open) return;
 
         const members = getCurrentCallMembers();
@@ -1318,22 +1694,45 @@ function initP2PStream() {
             results.forEach(r => {
                 if (!r.screen && !r.cam) {
                     dismissedTargets.delete(r.id);
-                } else if (!watchSessions.has(r.id) && !dismissedTargets.has(r.id)) {
-                    connectToTarget({ id: r.id, name: r.name });
+                    detectedLiveUsers.delete(r.id);
+                } else {
+                    detectedLiveUsers.set(r.id, r.name);
+                    if (!watchSessions.has(r.id) && !dismissedTargets.has(r.id)) {
+                        connectToTarget({ id: r.id, name: r.name });
+                    }
                 }
             });
+            updateSidebarBadges();
         } finally {
             isScanning = false;
         }
     };
 
-    scanInterval = window.setInterval(scanCallMembers, 5000);
+    scanInterval = window.setInterval(scanCallMembers, 4000);
 }
 
 export default definePlugin({
     name: "P2PScreenShare",
     description: "Transmissão de tela e câmera P2P via WebRTC independente dos servidores do Discord.",
-    authors: [{ name: "Você", id: 0n }],
+    authors: [
+        {
+            name: "Levvy",
+            id: 925351019460849695n
+        }
+    ],
+
+    settingsAboutComponent: () => (
+        <div style={{ marginTop: "8px", fontSize: "14px" }}>
+            <a
+                href="https://github.com/samuellfz/vencord-p2p-screenshare"
+                target="_blank"
+                rel="noreferrer"
+                style={{ color: "var(--text-link)", textDecoration: "underline", fontWeight: 600 }}
+            >
+                Ver projeto no GitHub
+            </a>
+        </div>
+    ),
 
     start() {
         initP2PStream();
@@ -1344,11 +1743,17 @@ export default definePlugin({
             clearInterval(uiSyncInterval);
             uiSyncInterval = null;
         }
+        document.getElementById("p2p-stream-action-menu")?.remove();
         restoreDiscordVoiceButtons();
+        removeSidebarLiveBadges();
         if (scanInterval) {
             clearInterval(scanInterval);
             scanInterval = null;
         }
+        activeViewerCalls.forEach(entry => {
+            try { entry.call.close(); } catch { }
+        });
+        activeViewerCalls.clear();
         localScreenStream?.getTracks().forEach(t => t.stop());
         localCamStream?.getTracks().forEach(t => t.stop());
         localScreenStream = null;
