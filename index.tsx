@@ -1386,7 +1386,6 @@ function initP2PStream() {
 
             hostScreenPeer.on("error", err => {
                 console.error("[P2PScreenShare] Screen Host Error:", err);
-                stopScreenHost();
             });
 
             localScreenStream.getVideoTracks()[0].onended = () => stopScreenHost();
@@ -1447,7 +1446,6 @@ function initP2PStream() {
 
             hostCamPeer.on("error", err => {
                 console.error("[P2PScreenShare] Cam Host Error:", err);
-                stopCamHost();
             });
 
             localCamStream.getVideoTracks()[0].onended = () => stopCamHost();
@@ -1516,7 +1514,6 @@ function initP2PStream() {
                     session.hasScreen = false;
                     session.tryingScreen = false;
                     session.overlay.setScreenStream(null);
-                    if (!session.hasCam) stopWatchingUser(target.id, false);
                 });
 
                 call.on("error", () => {
@@ -1553,7 +1550,6 @@ function initP2PStream() {
                     session.hasCam = false;
                     session.tryingCam = false;
                     session.overlay.setCamStream(null);
-                    if (!session.hasScreen) stopWatchingUser(target.id, false);
                 });
 
                 call.on("error", () => {
@@ -1716,15 +1712,15 @@ export default definePlugin({
     description: "Transmissão de tela e câmera P2P via WebRTC independente dos servidores do Discord.",
     authors: [
         {
-            name: "Levvy",
-            id: 925351019460849695n
+            name: "Samuel Sousa Freitas",
+            id: 0n
         }
     ],
 
     settingsAboutComponent: () => (
         <div style={{ marginTop: "8px", fontSize: "14px" }}>
             <a
-                href="https://github.com/samuellfz/vencord-p2p-screenshare"
+                href="https://github.com/SamuelSousaFreitas/vencordstream"
                 target="_blank"
                 rel="noreferrer"
                 style={{ color: "var(--text-link)", textDecoration: "underline", fontWeight: 600 }}
